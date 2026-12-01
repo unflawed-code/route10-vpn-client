@@ -143,6 +143,11 @@ def poll_report(
         # slow report is misreported as a detection.
         if (all_finished or state == "finished") and report_verdicts(payload):
             return payload
+        # FileScan also finishes some plain text files without producing any
+        # report at all (`reportsAmount` 0). Nothing is coming, so stop waiting
+        # instead of burning the whole budget on a verdict that cannot arrive.
+        if state == "finished" and no_report(payload):
+            return payload
 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -161,6 +166,13 @@ def poll_report(
             flush=True,
         )
         time.sleep(wait_seconds)
+
+
+def no_report(payload: dict[str, object]) -> bool:
+    """A finished flow that never produced a report and never will."""
+    if payload.get("reports"):
+        return False
+    return payload.get("reportsAmount") in (None, 0, "0")
 
 
 def report_verdicts(payload: dict[str, object]) -> list[dict[str, str]]:
@@ -198,6 +210,7 @@ class Submission:
     flow_id: str = ""
     verdicts: list[dict[str, str]] = field(default_factory=list)
     error: str = ""
+    no_report: bool = False
 
 
 def submit_file(client: FileScanClient, path: Path) -> Submission:
@@ -231,11 +244,13 @@ def wait_for_verdict(
         return submission
 
     verdicts = report_verdicts(payload)
-    if not verdicts:
-        # A finished flow with no report is a service problem, not a detection.
-        submission.error = f"no report verdict returned for flow {submission.flow_id}"
-    else:
+    if verdicts:
         submission.verdicts = verdicts
+    elif no_report(payload):
+        # Nothing to judge: note it, but it is not a verdict against the file.
+        submission.no_report = True
+    else:
+        submission.error = f"no report verdict returned for flow {submission.flow_id}"
     return submission
 
 
@@ -246,7 +261,12 @@ def markdown_row(path: Path, sha256: str, flow_id: str, verdict: dict[str, str])
     )
 
 
-def write_summary(rows: list[str], advisories: list[str], errors: list[str]) -> None:
+def write_summary(
+    rows: list[str],
+    advisories: list[str],
+    no_reports: list[str],
+    errors: list[str],
+) -> None:
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not summary_path:
         return
@@ -264,6 +284,13 @@ def write_summary(rows: list[str], advisories: list[str], errors: list[str]) -> 
                 "\nSuspicious verdicts are advisory: they are listed above and "
                 "annotated, but only malicious verdicts fail the job.\n"
             )
+        if no_reports:
+            handle.write(
+                "\nFiles FileScan finished without reporting on (no verdict "
+                "available):\n"
+            )
+            for item in no_reports:
+                handle.write(f"- {item}\n")
         if errors:
             handle.write(
                 "\nScans that never produced a verdict (infrastructure, not "
@@ -329,6 +356,7 @@ def main() -> int:
     rows: list[str] = []
     failures: list[str] = []
     advisories: list[str] = []
+    no_reports: list[str] = []
     errors: list[str] = []
 
     for result in results:
@@ -336,6 +364,20 @@ def main() -> int:
             rows.append(markdown_row(result.path, result.sha256, result.flow_id, UNKNOWN_VERDICT))
             errors.append(f"{result.path}: {result.error}")
             print(f"::error file={result.path.as_posix()}::{result.error}", flush=True)
+            continue
+
+        if result.no_report:
+            rows.append(
+                markdown_row(
+                    result.path,
+                    result.sha256,
+                    result.flow_id,
+                    {"verdict": "no-report", "threat_level": "", "confidence": ""},
+                )
+            )
+            note = f"{result.path}: no report returned for flow {result.flow_id}"
+            no_reports.append(note)
+            print(f"::warning file={result.path.as_posix()}::{note}", flush=True)
             continue
 
         for verdict in result.verdicts:
@@ -353,11 +395,15 @@ def main() -> int:
                 advisories.append(advisory)
                 print(f"::warning file={result.path.as_posix()}::{advisory}", flush=True)
 
-    write_summary(rows, advisories, errors)
+    write_summary(rows, advisories, no_reports, errors)
     if advisories:
         print("FileScan.IO advisories (not failing the job):")
         for advisory in advisories:
             print(f"- {advisory}")
+    if no_reports:
+        print("FileScan.IO finished without a report for:")
+        for note in no_reports:
+            print(f"- {note}")
     if errors:
         print("FileScan.IO scan errors (infrastructure, not detections):", file=sys.stderr)
         for error in errors:
