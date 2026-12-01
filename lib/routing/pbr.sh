@@ -276,8 +276,25 @@ pbr_hot_reload() {
     local ipset_v6="vpn6_${interface}"
     local table_name="${interface}_rt"
     
-    # Get current targets from ipset
-    local old_targets=$(ipset list "$ipset_name" 2>/dev/null | grep -E '^[0-9]' | tr '\n' ' ')
+    # Clients this table may still be routing. The setup pass rewrites the
+    # ipset before the commit runs, so a client dropped from the target list
+    # is often already gone from the set while its source rule survives.
+    local old_targets
+    old_targets=$(
+        {
+            ipset list "$ipset_name" 2>/dev/null | grep -E '^[0-9]'
+            ip rule show 2>/dev/null | awk -v tbl="$table_name" -v tid="$table" '
+                {
+                    src = ""
+                    dst = ""
+                    for (i = 1; i <= NF; i++) {
+                        if ($i == "from") src = $(i + 1)
+                        if ($i == "lookup" || $i == "table") dst = $(i + 1)
+                    }
+                    if (src != "" && src != "all" && (dst == tbl || dst == tid)) print src
+                }'
+        } | sort -u | tr '\n' ' '
+    )
     
     # Convert new targets to space-separated
     local new_list=$(echo "$new_targets" | tr ',' ' ')
@@ -286,8 +303,7 @@ pbr_hot_reload() {
     for old_ip in $old_targets; do
         local still_exists=0
         for new_ip in $new_list; do
-            local actual_ip=$(get_ip_from_target "$new_ip")
-            [ "$old_ip" = "$actual_ip" ] && still_exists=1 && break
+        [ "${old_ip%%/*}" = "$(get_ip_from_target "$new_ip" | cut -d'/' -f1)" ] && still_exists=1 && break
         done
         [ "$still_exists" = "0" ] && pbr_remove_client "$interface" "$table" "$old_ip"
     done
