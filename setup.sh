@@ -4,8 +4,7 @@
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-VERSION="v1.4.0"
-CRON_FILE="/etc/crontabs/root"
+VERSION="v1.4.1"CRON_FILE="/etc/crontabs/root"
 UPDATER_SCRIPT="${SCRIPT_DIR}/scripts/updater.sh"
 UPDATER_JOB_CMD="/bin/ash ${UPDATER_SCRIPT} check >/dev/null 2>&1"
 NON_INTERACTIVE=0
