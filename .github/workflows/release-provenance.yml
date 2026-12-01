@@ -115,6 +115,14 @@ jobs:
       contents: write
 
     steps:
+      # The notes below are read from docs/releases/<tag>.md, which only exists
+      # in a checkout; without this the fallback text always wins.
+      - name: Check out release notes
+        uses: actions/checkout@v5
+        with:
+          sparse-checkout: docs/releases
+          fetch-depth: 1
+
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
