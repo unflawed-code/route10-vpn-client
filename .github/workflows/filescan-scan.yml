@@ -10,11 +10,17 @@ permissions:
 
 env:
   MAX_FILESCAN_FILES: "5"
+  MAX_FILESCAN_PARALLEL: "5"
+  MAX_FILESCAN_TIMEOUT: "1200"
 
 jobs:
   changed-file-scan:
     name: Scan changed risky files
     runs-on: ubuntu-latest
+    # The budget is per scan and every flow is polled at the same time, so a
+    # full batch settles in about the time of one slow scan; this bound only
+    # catches a hang.
+    timeout-minutes: 45
 
     steps:
       - name: Check out repository
@@ -105,5 +111,7 @@ jobs:
           fi
           xargs -r -d '\n' python3 .github/scripts/filescan_scan.py \
             --max-files "$MAX_FILESCAN_FILES" \
-            --inter-scan-delay 5 \
+            --max-parallel "$MAX_FILESCAN_PARALLEL" \
+            --timeout-seconds "$MAX_FILESCAN_TIMEOUT" \
+            --submit-delay 5 \
             < .filescan-files

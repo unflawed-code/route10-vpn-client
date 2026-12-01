@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Submit selected files to FileScan.IO and fail on suspicious verdicts."""
+"""Submit selected files to FileScan.IO and fail on malicious verdicts."""
 
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -23,12 +25,18 @@ API_BASE = "https://www.filescan.io"
 # the client explicitly.
 USER_AGENT = "route10-vpn-client-ci/1.0 (+https://github.com/unflawed-code/route10-vpn-client)"
 DEFAULT_POLL_SECONDS = 15
-DEFAULT_MAX_POLLS = 40
+# The scan queue regularly needs longer than ten minutes for one file, and every
+# flow is polled at the same time, so the budget is wall clock rather than a poll
+# count: files no longer pay their timeout one after another.
+DEFAULT_TIMEOUT_SECONDS = 1200
+DEFAULT_MAX_PARALLEL = 5
+DEFAULT_SUBMIT_DELAY = 5
 # A malicious verdict fails the job. `suspicious` is advisory: FileScan's
 # heuristics raise it for benign behaviour such as the `chmod` calls in our own
 # installer (SH002), so it is reported but does not turn the build red.
 FAIL_VERDICTS = {"likely_malicious", "malicious"}
 ADVISORY_VERDICTS = {"suspicious"}
+UNKNOWN_VERDICT = {"verdict": "unknown", "threat_level": "", "confidence": ""}
 
 
 class FileScanClient:
@@ -120,9 +128,12 @@ def poll_report(
     flow_id: str,
     *,
     poll_seconds: int,
-    max_polls: int,
+    timeout_seconds: int,
 ) -> dict[str, object]:
-    for attempt in range(1, max_polls + 1):
+    deadline = time.monotonic() + timeout_seconds
+    attempt = 0
+    while True:
+        attempt += 1
         payload = client.get_report(flow_id)
         state = str(payload.get("state") or "")
         all_finished = bool(payload.get("allFinished"))
@@ -133,17 +144,23 @@ def poll_report(
         if (all_finished or state == "finished") and report_verdicts(payload):
             return payload
 
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(
+                f"Timed out after {timeout_seconds}s waiting for FileScan flow {flow_id}"
+            )
+
         pause = payload.get("pollPause")
         wait_seconds = poll_seconds
         if isinstance(pause, int) and pause > 0:
             wait_seconds = max(poll_seconds, pause)
+        wait_seconds = min(wait_seconds, max(1.0, remaining))
         print(
             f"FileScan flow {flow_id} is state={state or 'unknown'}; "
-            f"poll {attempt}/{max_polls}.",
+            f"poll {attempt}, {int(remaining)}s left.",
             flush=True,
         )
         time.sleep(wait_seconds)
-    raise RuntimeError(f"Timed out waiting for FileScan flow {flow_id}")
 
 
 def report_verdicts(payload: dict[str, object]) -> list[dict[str, str]]:
@@ -174,6 +191,54 @@ def report_verdicts(payload: dict[str, object]) -> list[dict[str, str]]:
     return verdicts
 
 
+@dataclass
+class Submission:
+    path: Path
+    sha256: str
+    flow_id: str = ""
+    verdicts: list[dict[str, str]] = field(default_factory=list)
+    error: str = ""
+
+
+def submit_file(client: FileScanClient, path: Path) -> Submission:
+    sha256 = sha256_file(path)
+    print(f"Submitting {path} ({path.stat().st_size} bytes, sha256={sha256})", flush=True)
+    try:
+        flow_id = client.scan_file(path)
+    except RuntimeError as exc:
+        return Submission(path=path, sha256=sha256, error=f"submission failed: {exc}")
+    return Submission(path=path, sha256=sha256, flow_id=flow_id)
+
+
+def wait_for_verdict(
+    client: FileScanClient,
+    submission: Submission,
+    *,
+    poll_seconds: int,
+    timeout_seconds: int,
+) -> Submission:
+    if submission.error:
+        return submission
+    try:
+        payload = poll_report(
+            client,
+            submission.flow_id,
+            poll_seconds=poll_seconds,
+            timeout_seconds=timeout_seconds,
+        )
+    except RuntimeError as exc:
+        submission.error = str(exc)
+        return submission
+
+    verdicts = report_verdicts(payload)
+    if not verdicts:
+        # A finished flow with no report is a service problem, not a detection.
+        submission.error = f"no report verdict returned for flow {submission.flow_id}"
+    else:
+        submission.verdicts = verdicts
+    return submission
+
+
 def markdown_row(path: Path, sha256: str, flow_id: str, verdict: dict[str, str]) -> str:
     return (
         f"| `{path.as_posix()}` | `{sha256[:12]}` | `{flow_id}` | "
@@ -181,7 +246,7 @@ def markdown_row(path: Path, sha256: str, flow_id: str, verdict: dict[str, str])
     )
 
 
-def write_summary(rows: list[str], advisories: list[str]) -> None:
+def write_summary(rows: list[str], advisories: list[str], errors: list[str]) -> None:
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not summary_path:
         return
@@ -199,14 +264,22 @@ def write_summary(rows: list[str], advisories: list[str]) -> None:
                 "\nSuspicious verdicts are advisory: they are listed above and "
                 "annotated, but only malicious verdicts fail the job.\n"
             )
+        if errors:
+            handle.write(
+                "\nScans that never produced a verdict (infrastructure, not "
+                "detections):\n"
+            )
+            for error in errors:
+                handle.write(f"- {error}\n")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--poll-seconds", type=int, default=DEFAULT_POLL_SECONDS)
-    parser.add_argument("--max-polls", type=int, default=DEFAULT_MAX_POLLS)
+    parser.add_argument("--timeout-seconds", type=int, default=DEFAULT_TIMEOUT_SECONDS)
     parser.add_argument("--max-files", type=int, default=5)
-    parser.add_argument("--inter-scan-delay", type=int, default=5)
+    parser.add_argument("--max-parallel", type=int, default=DEFAULT_MAX_PARALLEL)
+    parser.add_argument("--submit-delay", type=int, default=DEFAULT_SUBMIT_DELAY)
     parser.add_argument("files", nargs="+", type=Path)
     args = parser.parse_args()
 
@@ -224,71 +297,78 @@ def main() -> int:
         return 2
 
     client = FileScanClient(api_key)
+
+    # Submitting is cheap and the scan queue is what takes time, so upload one
+    # file at a time to stay clear of the rate limit and then wait on every flow
+    # at once. Sequentially, three files cost three full poll budgets in a row.
+    submissions: list[Submission] = []
+    for index, path in enumerate(selected):
+        if index > 0 and args.submit_delay > 0:
+            time.sleep(args.submit_delay)
+        submissions.append(submit_file(client, path))
+
+    workers = max(1, min(args.max_parallel, len(submissions)))
+    print(
+        f"Waiting for {len(submissions)} scan(s), up to {workers} at a time, "
+        f"each for up to {args.timeout_seconds}s.",
+        flush=True,
+    )
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(
+            pool.map(
+                lambda submission: wait_for_verdict(
+                    client,
+                    submission,
+                    poll_seconds=args.poll_seconds,
+                    timeout_seconds=args.timeout_seconds,
+                ),
+                submissions,
+            )
+        )
+
     rows: list[str] = []
     failures: list[str] = []
     advisories: list[str] = []
+    errors: list[str] = []
 
-    for index, path in enumerate(selected):
-        if index > 0 and args.inter_scan_delay > 0:
-            time.sleep(args.inter_scan_delay)
-        sha256 = sha256_file(path)
-        print(f"Submitting {path} ({path.stat().st_size} bytes, sha256={sha256})", flush=True)
-        flow_id = client.scan_file(path)
-        try:
-            payload = poll_report(
-                client,
-                flow_id,
-                poll_seconds=args.poll_seconds,
-                max_polls=args.max_polls,
-            )
-        except RuntimeError as exc:
-            print(str(exc), file=sys.stderr)
-            failures.append(f"{path}: {exc}")
-            rows.append(
-                markdown_row(
-                    path,
-                    sha256,
-                    flow_id,
-                    {"verdict": "unknown", "threat_level": "", "confidence": ""},
-                )
-            )
-            continue
-        verdicts = report_verdicts(payload)
-        if not verdicts:
-            failures.append(f"{path}: no report verdict returned for flow {flow_id}")
-            rows.append(
-                markdown_row(
-                    path,
-                    sha256,
-                    flow_id,
-                    {"verdict": "unknown", "threat_level": "", "confidence": ""},
-                )
-            )
+    for result in results:
+        if result.error:
+            rows.append(markdown_row(result.path, result.sha256, result.flow_id, UNKNOWN_VERDICT))
+            errors.append(f"{result.path}: {result.error}")
+            print(f"::error file={result.path.as_posix()}::{result.error}", flush=True)
             continue
 
-        for verdict in verdicts:
-            rows.append(markdown_row(path, sha256, flow_id, verdict))
+        for verdict in result.verdicts:
+            rows.append(markdown_row(result.path, result.sha256, result.flow_id, verdict))
             if verdict["verdict"] in FAIL_VERDICTS:
-                failures.append(f"{path}: verdict={verdict['verdict']}, sha256={sha256}")
+                failure = f"{result.path}: verdict={verdict['verdict']}, sha256={result.sha256}"
+                failures.append(failure)
+                print(f"::error file={result.path.as_posix()}::{failure}", flush=True)
             elif verdict["verdict"] in ADVISORY_VERDICTS:
                 advisory = (
-                    f"{path}: verdict={verdict['verdict']} "
+                    f"{result.path}: verdict={verdict['verdict']} "
                     f"(threat={verdict['threat_level']}, confidence={verdict['confidence']}), "
-                    f"sha256={sha256}"
+                    f"sha256={result.sha256}"
                 )
                 advisories.append(advisory)
-                print(f"::warning file={path.as_posix()}::{advisory}", flush=True)
+                print(f"::warning file={result.path.as_posix()}::{advisory}", flush=True)
 
-    write_summary(rows, advisories)
+    write_summary(rows, advisories, errors)
     if advisories:
         print("FileScan.IO advisories (not failing the job):")
         for advisory in advisories:
             print(f"- {advisory}")
+    if errors:
+        print("FileScan.IO scan errors (infrastructure, not detections):", file=sys.stderr)
+        for error in errors:
+            print(f"- {error}", file=sys.stderr)
     if failures:
         print("FileScan.IO detections found:", file=sys.stderr)
         for failure in failures:
             print(f"- {failure}", file=sys.stderr)
         return 1
+    if errors:
+        return 3
 
     print("FileScan.IO scan completed without malicious verdicts.")
     return 0
