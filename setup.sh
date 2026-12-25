@@ -6,6 +6,7 @@ set -eu
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 VERSION="v1.4.2"
 CRON_FILE="/etc/crontabs/root"
+POST_CFG_FILE="${POST_CFG_FILE:-/cfg/post-cfg.sh}"
 UPDATER_SCRIPT="${SCRIPT_DIR}/scripts/updater.sh"
 UPDATER_JOB_CMD="/bin/ash ${UPDATER_SCRIPT} check >/dev/null 2>&1"
 NON_INTERACTIVE=0
@@ -103,11 +104,39 @@ configure_cron() {
     fi
 }
 
+configure_boot_hook() {
+    local hook_file="${POST_CFG_FILE:-/cfg/post-cfg.sh}"
+    local hook_line="/bin/ash ${SCRIPT_DIR}/setup.sh --non-interactive"
+    [ -f "$hook_file" ] || return 0
+    if grep -Fq "$hook_line" "$hook_file" 2>/dev/null; then
+        return 0
+    fi
+
+    # The router keeps /etc in RAM, so the cron entry and uci values are lost
+    # at reboot. post-cfg.sh runs at boot; call setup.sh from it to restore them.
+    awk -v line="$hook_line" '
+        BEGIN { placed = 0 }
+        {
+            if (!placed && NR == 1 && $0 !~ /^#!/) { print line; placed = 1 }
+            print
+            if (!placed && NR == 1 && $0 ~ /^#!/) { print line; placed = 1 }
+        }
+        END { if (!placed) print line }
+    ' "$hook_file" > "${hook_file}.tmp" || { rm -f "${hook_file}.tmp"; return 0; }
+    if cat "${hook_file}.tmp" > "$hook_file" 2>/dev/null; then
+        rm -f "${hook_file}.tmp"
+        echo "Configured boot hook in $hook_file"
+    else
+        rm -f "${hook_file}.tmp"
+    fi
+}
+
 echo "=== Route10 VPN Client Setup (${VERSION}) ==="
 
 ensure_project_script_permissions
 
 configure_cron
+configure_boot_hook
 update_uci_version
 printf '%s\n' "$VERSION" > "$INSTALL_VERSION_FILE" 2>/dev/null || true
 

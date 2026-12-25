@@ -25,6 +25,7 @@ run_test "core/ipv4-only-host-target" "$PROJECT_ROOT/tests/core/ipv4-only-host-t
 run_test "core/killswitch-allow-tunnel" "$PROJECT_ROOT/tests/core/killswitch-allow-tunnel-test.sh"
 run_test "core/split-core-guard" "$PROJECT_ROOT/tests/core/split-core-guard-test.sh"
 run_test "core/version-declaration" "$PROJECT_ROOT/tests/core/version-declaration-test.sh"
+run_test "core/boot-hook" "$PROJECT_ROOT/tests/core/boot-hook-test.sh"
 run_test "core/updater-verify" "$PROJECT_ROOT/tests/core/updater-verify-test.sh"
 run_test "plugins/manage-commands-parity" "$PROJECT_ROOT/tests/plugins/manage-commands-parity-test.sh"
 run_test "phase7/state-ipv6-profile" "$PROJECT_ROOT/tests/phase7-state-ipv6-profile-test.sh"
