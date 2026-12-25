@@ -4,7 +4,7 @@
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-VERSION="v1.4.2"
+VERSION="v1.5.0"
 CRON_FILE="/etc/crontabs/root"
 POST_CFG_FILE="${POST_CFG_FILE:-/cfg/post-cfg.sh}"
 UPDATER_SCRIPT="${SCRIPT_DIR}/scripts/updater.sh"
