@@ -2,7 +2,7 @@
 # ${VPN_PREFIX} VPN Client - WireGuard Implementation
 # WireGuard-specific setup that uses the VPN core lifecycle manager
 
-WG_VERSION="v1.5.0"
+WG_VERSION="v1.5.1"
 
 set -e
 

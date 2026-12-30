@@ -4,7 +4,7 @@
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-VERSION="v1.5.0"
+VERSION="v1.5.1"
 CRON_FILE="/etc/crontabs/root"
 POST_CFG_FILE="${POST_CFG_FILE:-/cfg/post-cfg.sh}"
 UPDATER_SCRIPT="${SCRIPT_DIR}/scripts/updater.sh"
@@ -131,6 +131,14 @@ configure_boot_hook() {
     fi
 }
 
+restore_vpn_interfaces() {
+    local restore_script="${SCRIPT_DIR}/scripts/boot-restore.sh"
+    [ -f "$restore_script" ] || return 0
+    [ "${VPN_BOOT_RESTORE:-1}" = "1" ] || return 0
+    /bin/ash "$restore_script" || echo "Warning: VPN boot restore failed."
+    return 0
+}
+
 echo "=== Route10 VPN Client Setup (${VERSION}) ==="
 
 ensure_project_script_permissions
@@ -139,6 +147,7 @@ configure_cron
 configure_boot_hook
 update_uci_version
 printf '%s\n' "$VERSION" > "$INSTALL_VERSION_FILE" 2>/dev/null || true
+restore_vpn_interfaces
 
 echo "Setup complete."
 if [ "$VPN_ENABLE_AUTO_UPDATE" = "1" ]; then
