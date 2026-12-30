@@ -1187,6 +1187,7 @@ vpn_core_delete() {
     # Persist UCI cleanup changes from core + post-delete hooks.
     uci commit network 2>/dev/null || true
     uci commit firewall 2>/dev/null || true
+    type db_persist_state >/dev/null 2>&1 && db_persist_state
     
     echo "Done - $iface deleted and cleaned up"
     return 0
@@ -1436,6 +1437,9 @@ vpn_core_commit() {
     local staged_list
     staged_list=$(db_list_staged)
     if [ -z "$staged_list" ]; then
+        # Still snapshot committed interfaces so a plain commit after an
+        # upgrade creates the boot-restore state file.
+        type db_persist_state >/dev/null 2>&1 && db_persist_state
         echo "No staged configurations found."
         return 0
     fi
@@ -1443,6 +1447,7 @@ vpn_core_commit() {
     local actionable
     actionable=$(echo "$staged_list" | awk -F'|' '$6 == "0" || $7 == "1" { print 1; exit }')
     if [ -z "$actionable" ]; then
+        type db_persist_state >/dev/null 2>&1 && db_persist_state
         echo "No staged configurations found."
         return 0
     fi
@@ -1559,6 +1564,9 @@ EOF
     
     rm -f "$new_ifaces_file" "$hot_reload_file" "$split_file" "$ipv6_profile_file"
     
+    # Save committed definitions on /cfg so the boot hook can restore them.
+    type db_persist_state >/dev/null 2>&1 && db_persist_state
+    
     vpn_core_run_hooks post_commit
     echo "Commit complete."
     return 0
@@ -1584,6 +1592,9 @@ vpn_core_reapply() {
             vpn_core_run_hooks fw_reload "$iface"
         fi
     done
+    # The updater runs reapply after applying a new version; snapshot the
+    # committed interfaces so the next boot can restore them.
+    type db_persist_state >/dev/null 2>&1 && db_persist_state
 }
 
 # === DHCP EVENT HANDLING ===

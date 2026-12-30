@@ -9,6 +9,29 @@ fi
 
 # Default database path (can be overridden before sourcing)
 PBR_DB_PATH="${PBR_DB_PATH:-/tmp/${VPN_PREFIX}/pbr.db}"
+
+# Persistent copy of committed interface definitions. /tmp is RAM-backed on the
+# router, so the SQLite DB is empty after a reboot or firmware update. This file
+# lives under the install directory (on /cfg) and lets boot restore re-stage the
+# interfaces that were committed.
+VPN_STATE_DIR="${VPN_STATE_DIR:-${VPN_BASE_DIR:-/cfg/vpn-custom}/.state}"
+VPN_STATE_FILE="${VPN_STATE_FILE:-${VPN_STATE_DIR}/interfaces.state}"
+
+# Write committed interface definitions to the persistent state file.
+# Usage: db_persist_state
+db_persist_state() {
+    local db="${PBR_DB_PATH:-}"
+    [ -f "$db" ] || return 0
+    mkdir -p "$(dirname "$VPN_STATE_FILE")" 2>/dev/null || return 0
+    local tmp="${VPN_STATE_FILE}.tmp"
+    {
+        printf '%s\n' '# type|name|conf|routing_table|target_ips|domains|dns_servers|ipv6_mode'
+        sqlite3 -separator '|' "$db" "SELECT COALESCE(type,''), name, COALESCE(conf,''), COALESCE(routing_table,''), COALESCE(target_ips,''), COALESCE(domains,''), COALESCE(dns_servers,''), COALESCE(ipv6_mode,'nat66') FROM interfaces WHERE committed = 1 ORDER BY name;"
+    } > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
+    mv "$tmp" "$VPN_STATE_FILE" 2>/dev/null || { rm -f "$tmp"; return 0; }
+    chmod 600 "$VPN_STATE_FILE" 2>/dev/null || true
+    return 0
+}
 PBR_DB_BUSY_TIMEOUT_MS="${PBR_DB_BUSY_TIMEOUT_MS:-${WG_DB_BUSY_TIMEOUT_MS:-5000}}"
 WG_DB_BUSY_TIMEOUT_MS="${WG_DB_BUSY_TIMEOUT_MS:-$PBR_DB_BUSY_TIMEOUT_MS}"
 

@@ -36,15 +36,58 @@ validate_routing_table() {
     [ "$table" -ge "$start" ] && [ "$table" -le "$end" ]
 }
 
-# Wait for system to be ready if uptime is less than 60 seconds
+# Wait for system to be ready if uptime is less than VPN_BOOT_WAIT_MAX seconds.
+# Bounded so a boot hook can never hang forever.
 wait_for_system_ready() {
-    local uptime_secs wait_secs
-    uptime_secs=$(awk '{print int($1)}' /proc/uptime 2>/dev/null)
-    if [ -n "$uptime_secs" ] && [ "$uptime_secs" -lt 60 ]; then
-        wait_secs=$((60 - uptime_secs))
+    local uptime_secs wait_secs max_wait
+    max_wait="${VPN_BOOT_WAIT_MAX:-60}"
+    case "$max_wait" in ''|*[!0-9]*) max_wait=60 ;; esac
+    [ "$max_wait" -gt 0 ] || return 0
+    uptime_secs=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || true)
+    if [ -n "$uptime_secs" ] && [ "$uptime_secs" -lt "$max_wait" ]; then
+        wait_secs=$((max_wait - uptime_secs))
         echo "System uptime is ${uptime_secs}s. Waiting ${wait_secs}s for system to be ready..."
         sleep "$wait_secs"
     fi
+}
+
+# Return 0 when the WAN interface is up or a default route exists.
+wan_is_ready() {
+    if command -v ubus >/dev/null 2>&1; then
+        if ubus call network.interface.wan status 2>/dev/null | grep -q '"up": true'; then
+            return 0
+        fi
+    fi
+    if command -v ip >/dev/null 2>&1; then
+        if ip route show default 2>/dev/null | grep -q .; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# Wait for the WAN to be ready before starting VPN tunnels (bounded).
+# Returns 0 when ready, 1 when the timeout is reached.
+# Args: $1=timeout seconds (default VPN_BOOT_WAN_TIMEOUT or 90)
+wait_for_wan_ready() {
+    local timeout interval elapsed
+    timeout="${1:-${VPN_BOOT_WAN_TIMEOUT:-90}}"
+    case "$timeout" in ''|*[!0-9]*) timeout=90 ;; esac
+    [ "$timeout" -gt 0 ] || return 0
+    interval="${VPN_BOOT_WAN_POLL:-2}"
+    case "$interval" in ''|*[!0-9]*) interval=2 ;; esac
+    [ "$interval" -gt 0 ] || interval=1
+
+    elapsed=0
+    while [ "$elapsed" -lt "$timeout" ]; do
+        if wan_is_ready; then
+            return 0
+        fi
+        sleep "$interval"
+        elapsed=$((elapsed + interval))
+    done
+    echo "Warning: WAN was not ready after ${timeout}s." >&2
+    return 1
 }
 
 # === MAC ADDRESS UTILITIES ===
